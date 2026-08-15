@@ -10,6 +10,7 @@ import secrets
 import sqlite3
 import threading
 import time
+from io import BytesIO
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -17,10 +18,12 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
-from flask import Flask, abort, flash, jsonify, redirect, render_template, request, session, url_for
+from flask import Flask, abort, flash, jsonify, redirect, render_template, request, send_file, session, url_for
 from pywebpush import WebPushException, webpush
 from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.middleware.proxy_fix import ProxyFix
+
+from invoice_pdf import build_auto_posto_invoice_pdf
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -200,7 +203,22 @@ def create_app(test_config: dict | None = None) -> Flask:
             for column, statement in expense_migrations.items():
                 if column not in expense_columns:
                     connection.execute(statement)
+            auto_account_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(auto_posto_accounts)")
+            }
+            if "invoice_due_day" not in auto_account_columns:
+                connection.execute(
+                    "ALTER TABLE auto_posto_accounts ADD COLUMN invoice_due_day INTEGER NOT NULL DEFAULT 10"
+                )
+            auto_expense_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(auto_posto_expenses)")
+            }
+            if "invoice_id" not in auto_expense_columns:
+                connection.execute(
+                    "ALTER TABLE auto_posto_expenses ADD COLUMN invoice_id INTEGER REFERENCES auto_posto_invoices(id) ON DELETE RESTRICT"
+                )
             connection.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_expenses_recurrence_due ON expenses(recurrence_key, due_on) WHERE recurrence_key IS NOT NULL")
+            connection.execute("CREATE INDEX IF NOT EXISTS idx_auto_posto_expenses_invoice ON auto_posto_expenses(invoice_id)")
             migrated = connection.execute("SELECT value FROM app_metadata WHERE key='expenses_split_v1'").fetchone()
             if not migrated:
                 connection.execute(
@@ -339,18 +357,171 @@ def create_app(test_config: dict | None = None) -> Flask:
 
     def auto_posto_snapshot(connection: sqlite3.Connection, user_id: int) -> dict:
         account = connection.execute(
-            "SELECT limit_cents FROM auto_posto_accounts WHERE user_id=?", (user_id,)
+            "SELECT limit_cents,invoice_due_day FROM auto_posto_accounts WHERE user_id=?", (user_id,)
         ).fetchone()
         limit_cents = int(account["limit_cents"]) if account else 0
-        spent_cents = int(connection.execute(
-            "SELECT COALESCE(SUM(amount_cents),0) FROM auto_posto_expenses WHERE user_id=?", (user_id,)
-        ).fetchone()[0])
+        invoice_due_day = int(account["invoice_due_day"]) if account else 10
+        totals = connection.execute(
+            """SELECT
+                 COALESCE(SUM(CASE WHEN a.invoice_id IS NULL OR i.paid_at IS NULL THEN a.amount_cents ELSE 0 END),0) outstanding,
+                 COALESCE(SUM(CASE WHEN a.invoice_id IS NULL THEN a.amount_cents ELSE 0 END),0) current_cycle,
+                 COALESCE(SUM(CASE WHEN a.invoice_id IS NOT NULL AND i.paid_at IS NULL THEN a.amount_cents ELSE 0 END),0) invoiced
+               FROM auto_posto_expenses a
+               LEFT JOIN auto_posto_invoices i ON i.id=a.invoice_id
+               WHERE a.user_id=?""",
+            (user_id,),
+        ).fetchone()
+        spent_cents = int(totals["outstanding"])
         return {
             "limit_cents": limit_cents,
+            "invoice_due_day": invoice_due_day,
             "spent_cents": spent_cents,
+            "current_cycle_cents": int(totals["current_cycle"]),
+            "unpaid_invoices_cents": int(totals["invoiced"]),
             "available_cents": max(0, limit_cents - spent_cents),
             "usage_percent": min(100, round(spent_cents / limit_cents * 100)) if limit_cents else 0,
         }
+
+    def auto_posto_reference_label(reference_month: str) -> str:
+        return f"{reference_month[5:7]}/{reference_month[:4]}"
+
+    def ensure_auto_posto_category(connection: sqlite3.Connection, user_id: int) -> int:
+        connection.execute(
+            "INSERT OR IGNORE INTO categories(user_id,name,color) VALUES(?, 'Auto Posto', '#0f766e')",
+            (user_id,),
+        )
+        return int(connection.execute(
+            "SELECT id FROM categories WHERE user_id=? AND name='Auto Posto'", (user_id,)
+        ).fetchone()["id"])
+
+    def close_due_auto_posto_invoices(as_of: date, user_id: int | None = None) -> list[dict]:
+        """Close every unbilled month before the current one and create its payable expense."""
+
+        current_month = as_of.strftime("%Y-%m")
+        closed: list[dict] = []
+        with db() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            filters = ["a.invoice_id IS NULL", "substr(a.occurred_on,1,7) < ?"]
+            parameters: list[object] = [current_month]
+            if user_id is not None:
+                filters.append("a.user_id=?")
+                parameters.append(user_id)
+            groups = connection.execute(
+                f"""SELECT a.user_id,substr(a.occurred_on,1,7) reference_month,
+                            SUM(a.amount_cents) total_cents,COUNT(*) item_count
+                     FROM auto_posto_expenses a
+                     WHERE {' AND '.join(filters)}
+                     GROUP BY a.user_id,substr(a.occurred_on,1,7)
+                     ORDER BY reference_month""",
+                tuple(parameters),
+            ).fetchall()
+
+            for group in groups:
+                existing = connection.execute(
+                    "SELECT * FROM auto_posto_invoices WHERE user_id=? AND reference_month=?",
+                    (group["user_id"], group["reference_month"]),
+                ).fetchone()
+                if existing:
+                    connection.execute(
+                        """UPDATE auto_posto_expenses SET invoice_id=?
+                           WHERE user_id=? AND invoice_id IS NULL AND substr(occurred_on,1,7)=?""",
+                        (existing["id"], group["user_id"], group["reference_month"]),
+                    )
+                    continue
+
+                account = connection.execute(
+                    "SELECT invoice_due_day FROM auto_posto_accounts WHERE user_id=?", (group["user_id"],)
+                ).fetchone()
+                due_day = int(account["invoice_due_day"]) if account else 10
+                due_on = date(as_of.year, as_of.month, min(28, max(1, due_day))).isoformat()
+                category_id = ensure_auto_posto_category(connection, int(group["user_id"]))
+                reference_label = auto_posto_reference_label(group["reference_month"])
+                expense_cursor = connection.execute(
+                    """INSERT INTO expenses(
+                         user_id,description,amount_cents,category_id,due_on,installment_count,notes
+                       ) VALUES(?,?,?,?,?,1,?)""",
+                    (
+                        group["user_id"],
+                        f"Fatura Auto Posto - {reference_label}",
+                        group["total_cents"],
+                        category_id,
+                        due_on,
+                        f"Fatura fechada com {group['item_count']} lançamento(s) do Auto Posto.",
+                    ),
+                )
+                invoice_cursor = connection.execute(
+                    """INSERT INTO auto_posto_invoices(
+                         user_id,reference_month,total_cents,closed_on,due_on,expense_id
+                       ) VALUES(?,?,?,?,?,?)""",
+                    (
+                        group["user_id"], group["reference_month"], group["total_cents"],
+                        as_of.isoformat(), due_on, expense_cursor.lastrowid,
+                    ),
+                )
+                connection.execute(
+                    """UPDATE auto_posto_expenses SET invoice_id=?
+                       WHERE user_id=? AND invoice_id IS NULL AND substr(occurred_on,1,7)=?""",
+                    (invoice_cursor.lastrowid, group["user_id"], group["reference_month"]),
+                )
+                closed.append({
+                    "id": invoice_cursor.lastrowid,
+                    "user_id": int(group["user_id"]),
+                    "reference_month": group["reference_month"],
+                    "total_cents": int(group["total_cents"]),
+                    "due_on": due_on,
+                    "expense_id": expense_cursor.lastrowid,
+                })
+        return closed
+
+    def auto_posto_invoice_pdf_response(invoice_id: int, user_id: int):
+        with db() as connection:
+            invoice = connection.execute(
+                """SELECT i.*,u.full_name,u.username,a.limit_cents
+                   FROM auto_posto_invoices i
+                   JOIN users u ON u.id=i.user_id
+                   LEFT JOIN auto_posto_accounts a ON a.user_id=i.user_id
+                   WHERE i.id=? AND i.user_id=?""",
+                (invoice_id, user_id),
+            ).fetchone()
+            if not invoice or not invoice["paid_at"]:
+                abort(404)
+            items = connection.execute(
+                """SELECT * FROM auto_posto_expenses
+                   WHERE invoice_id=? AND user_id=? ORDER BY occurred_on,id""",
+                (invoice_id, user_id),
+            ).fetchall()
+        invoice_data = dict(invoice)
+        pdf_bytes = build_auto_posto_invoice_pdf(
+            invoice_data,
+            {"full_name": invoice_data["full_name"], "username": invoice_data["username"]},
+            [dict(item) for item in items],
+            int(invoice_data["limit_cents"] or 0),
+        )
+        filename = f"fatura-auto-posto-{invoice_data['reference_month']}.pdf"
+        return send_file(
+            BytesIO(pdf_bytes),
+            mimetype="application/pdf",
+            as_attachment=True,
+            download_name=filename,
+            max_age=0,
+        )
+
+    def notification_state(user_id: int) -> dict:
+        with db() as connection:
+            preference = connection.execute(
+                "SELECT * FROM notification_preferences WHERE user_id=?", (user_id,)
+            ).fetchone()
+            subscription_count = connection.execute(
+                "SELECT COUNT(*) FROM push_subscriptions WHERE user_id=?", (user_id,)
+            ).fetchone()[0]
+        state = dict(preference) if preference else {
+            "enabled": 0,
+            "daily_time": "09:00",
+            "timezone": "America/Sao_Paulo",
+            "last_notified_on": None,
+        }
+        state["active"] = bool(state["enabled"] and subscription_count)
+        return state
 
     def parse_amount_cents(raw_value: str) -> int:
         normalized = str(raw_value).strip().replace(".", "").replace(",", ".")
@@ -366,9 +537,14 @@ def create_app(test_config: dict | None = None) -> Flask:
         }
 
     def send_due_notifications(now_utc: datetime | None = None, force: bool = False) -> dict:
-        if not app.config.get("VAPID_PRIVATE_KEY"):
-            return {"users": 0, "sent": 0, "failed": 0, "available": False}
         current_utc = now_utc or datetime.now(ZoneInfo("UTC"))
+        closing_day = current_utc.astimezone(ZoneInfo("America/Sao_Paulo")).date()
+        closed_invoices = close_due_auto_posto_invoices(closing_day)
+        if not app.config.get("VAPID_PRIVATE_KEY"):
+            return {
+                "users": 0, "sent": 0, "failed": 0, "skipped": 0,
+                "closed_invoices": len(closed_invoices), "available": False,
+            }
         with db() as connection:
             preferences = connection.execute(
                 """SELECT p.* FROM notification_preferences p
@@ -377,7 +553,10 @@ def create_app(test_config: dict | None = None) -> Flask:
                    )"""
             ).fetchall()
 
-        result = {"users": 0, "sent": 0, "failed": 0, "available": True}
+        result = {
+            "users": 0, "sent": 0, "failed": 0, "skipped": 0,
+            "closed_invoices": len(closed_invoices), "available": True,
+        }
         for preference in preferences:
             try:
                 local_now = current_utc.astimezone(ZoneInfo(preference["timezone"]))
@@ -397,14 +576,53 @@ def create_app(test_config: dict | None = None) -> Flask:
                 subscriptions = connection.execute(
                     "SELECT * FROM push_subscriptions WHERE user_id=?", (preference["user_id"],)
                 ).fetchall()
-                snapshot = auto_posto_snapshot(connection, preference["user_id"])
+                due_soon_end = (local_now.date() + timedelta(days=7)).isoformat()
+                expense_alerts = connection.execute(
+                    """SELECT
+                         COUNT(CASE WHEN due_on < ? THEN 1 END) overdue_count,
+                         COALESCE(SUM(CASE WHEN due_on < ? THEN amount_cents ELSE 0 END),0) overdue_cents,
+                         COUNT(CASE WHEN due_on BETWEEN ? AND ? THEN 1 END) due_soon_count,
+                         COALESCE(SUM(CASE WHEN due_on BETWEEN ? AND ? THEN amount_cents ELSE 0 END),0) due_soon_cents
+                       FROM expenses WHERE user_id=? AND paid_at IS NULL""",
+                    (
+                        local_day, local_day, local_day, due_soon_end,
+                        local_day, due_soon_end, preference["user_id"],
+                    ),
+                ).fetchone()
+                invoice = None
+                if local_now.day == 1:
+                    invoice = connection.execute(
+                        """SELECT * FROM auto_posto_invoices
+                           WHERE user_id=? AND closed_on=? ORDER BY id DESC LIMIT 1""",
+                        (preference["user_id"], local_day),
+                    ).fetchone()
 
             result["users"] += 1
+            parts = []
+            if invoice:
+                parts.append(
+                    f"Fatura Auto Posto {auto_posto_reference_label(invoice['reference_month'])} fechada: "
+                    f"{format_money_cents(invoice['total_cents'])}, vencimento em "
+                    f"{invoice['due_on'][8:10]}/{invoice['due_on'][5:7]}."
+                )
+            if expense_alerts["overdue_count"]:
+                parts.append(
+                    f"{expense_alerts['overdue_count']} despesa(s) vencida(s), total de "
+                    f"{format_money_cents(expense_alerts['overdue_cents'])}."
+                )
+            if expense_alerts["due_soon_count"]:
+                parts.append(
+                    f"{expense_alerts['due_soon_count']} despesa(s) vence(m) nos próximos 7 dias, total de "
+                    f"{format_money_cents(expense_alerts['due_soon_cents'])}."
+                )
+            if not parts:
+                result["skipped"] += 1
+                continue
             message = {
-                "title": "Nexo · lembrete diário",
-                "body": f"Auto Posto: {format_money_cents(snapshot['available_cents'])} disponíveis. Registre os gastos do dia.",
-                "url": "/auto-posto",
-                "tag": f"nexo-daily-{local_day}",
+                "title": "Nexo · fatura fechada" if invoice else "Nexo · despesas para acompanhar",
+                "body": " ".join(parts),
+                "url": "/expenses",
+                "tag": f"nexo-expenses-{local_day}",
             }
             delivered = 0
             for subscription in subscriptions:
@@ -755,16 +973,22 @@ def create_app(test_config: dict | None = None) -> Flask:
 
     @app.get("/api/v2/expenses")
     def api_expenses_list():
+        user_id = None
         with db() as connection:
             user, failure = api_user(connection)
             if failure:
                 return failure
-            ensure_recurring_expenses(user["id"])
+            user_id = user["id"]
+        ensure_recurring_expenses(user_id)
+        close_due_auto_posto_invoices(date.today(), user_id)
+        with db() as connection:
             rows = connection.execute(
-                """SELECT e.*,COALESCE(c.name,'Sem categoria') category_name,COALESCE(c.color,'#64748b') color
+                """SELECT e.*,COALESCE(c.name,'Sem categoria') category_name,COALESCE(c.color,'#64748b') color,
+                          i.id auto_posto_invoice_id,i.reference_month
                    FROM expenses e LEFT JOIN categories c ON c.id=e.category_id
+                   LEFT JOIN auto_posto_invoices i ON i.expense_id=e.id
                    WHERE e.user_id=? ORDER BY CASE WHEN e.paid_at IS NULL THEN 0 ELSE 1 END,e.due_on,e.id""",
-                (user["id"],),
+                (user_id,),
             ).fetchall()
         return jsonify({"expenses": [dict(row) for row in rows]})
 
@@ -803,27 +1027,42 @@ def create_app(test_config: dict | None = None) -> Flask:
             if failure:
                 return failure
             expense = connection.execute("SELECT * FROM expenses WHERE id=? AND user_id=?", (expense_id, user["id"])).fetchone()
+            invoice = connection.execute(
+                "SELECT * FROM auto_posto_invoices WHERE expense_id=? AND user_id=?", (expense_id, user["id"])
+            ).fetchone()
             if not expense or expense["paid_at"]:
                 return jsonify({"error": "Despesa indisponÃƒÂ­vel para pagamento."}), 409
+            installment_amount = round(expense["amount_cents"] / expense["installment_count"])
             balance = connection.execute(
                 "SELECT COALESCE(SUM(CASE WHEN type='income' THEN amount_cents ELSE -amount_cents END),0) FROM transactions WHERE user_id=?",
                 (user["id"],),
             ).fetchone()[0]
-            if balance < expense["amount_cents"]:
+            if balance < installment_amount:
                 return jsonify({"error": "Saldo insuficiente para pagar esta parcela."}), 409
             paid = expense["installments_paid"] + 1
             completed = paid >= expense["installment_count"]
+            paid_at = datetime.now().isoformat(timespec="seconds") if completed else None
             connection.execute(
                 "UPDATE expenses SET installments_paid=?,paid_at=? WHERE id=? AND user_id=?",
-                (paid, datetime.now().isoformat(timespec="seconds") if completed else None, expense_id, user["id"]),
+                (paid, paid_at, expense_id, user["id"]),
             )
             connection.execute(
                 """INSERT INTO transactions(user_id,category_id,description,amount_cents,type,occurred_on,notes,source,expense_id)
                    VALUES(?,?,?,?, 'expense', ?,?,'expense_payment',?)""",
-                (user["id"], expense["category_id"], f"Pagamento: {expense['description']}", expense["amount_cents"],
+                (user["id"], expense["category_id"], f"Pagamento: {expense['description']}", installment_amount,
                  date.today().isoformat(), f"Parcela {paid}/{expense['installment_count']}", expense_id),
             )
-        return jsonify({"paid_installments": paid, "completed": completed})
+            if invoice and completed:
+                connection.execute(
+                    "UPDATE auto_posto_invoices SET paid_at=? WHERE id=? AND user_id=?",
+                    (paid_at, invoice["id"], user["id"]),
+                )
+        return jsonify({
+            "paid_installments": paid,
+            "completed": completed,
+            "invoice_pdf_url": url_for("api_auto_posto_invoice_pdf", invoice_id=invoice["id"])
+            if invoice and completed else None,
+        })
 
     @app.post("/api/v2/expenses/<int:expense_id>/restore")
     def api_expenses_restore(expense_id: int):
@@ -832,9 +1071,13 @@ def create_app(test_config: dict | None = None) -> Flask:
             if failure:
                 return failure
             expense = connection.execute("SELECT * FROM expenses WHERE id=? AND user_id=?", (expense_id, user["id"])).fetchone()
+            invoice = connection.execute(
+                "SELECT id FROM auto_posto_invoices WHERE expense_id=? AND user_id=?", (expense_id, user["id"])
+            ).fetchone()
             if not expense or expense["installments_paid"] < 1:
                 return jsonify({"error": "Esta despesa ainda nÃƒÂ£o possui parcela paga."}), 409
             restored = expense["installments_paid"]
+            installment_amount = round(expense["amount_cents"] / expense["installment_count"])
             connection.execute(
                 "UPDATE expenses SET installments_paid=?,paid_at=NULL WHERE id=? AND user_id=?",
                 (restored - 1, expense_id, user["id"]),
@@ -842,9 +1085,14 @@ def create_app(test_config: dict | None = None) -> Flask:
             connection.execute(
                 """INSERT INTO transactions(user_id,category_id,description,amount_cents,type,occurred_on,notes,source,expense_id)
                    VALUES(?,?,?,?, 'income', ?,?,'expense_restore',?)""",
-                (user["id"], expense["category_id"], f"Estorno: {expense['description']}", expense["amount_cents"],
+                (user["id"], expense["category_id"], f"Estorno: {expense['description']}", installment_amount,
                  date.today().isoformat(), f"RestauraÃƒÂ§ÃƒÂ£o da parcela {restored}", expense_id),
             )
+            if invoice:
+                connection.execute(
+                    "UPDATE auto_posto_invoices SET paid_at=NULL WHERE id=? AND user_id=?",
+                    (invoice["id"], user["id"]),
+                )
         return jsonify({"paid_installments": restored - 1})
 
     @app.delete("/api/v2/expenses/<int:expense_id>")
@@ -853,9 +1101,16 @@ def create_app(test_config: dict | None = None) -> Flask:
             user, failure = api_user(connection)
             if failure:
                 return failure
-            expense = connection.execute("SELECT recurrence_key FROM expenses WHERE id=? AND user_id=?", (expense_id, user["id"])).fetchone()
+            expense = connection.execute(
+                """SELECT e.recurrence_key,i.id auto_posto_invoice_id
+                   FROM expenses e LEFT JOIN auto_posto_invoices i ON i.expense_id=e.id
+                   WHERE e.id=? AND e.user_id=?""",
+                (expense_id, user["id"]),
+            ).fetchone()
             if not expense:
                 return jsonify({"error": "Despesa nÃƒÂ£o encontrada."}), 404
+            if expense["auto_posto_invoice_id"]:
+                return jsonify({"error": "A fatura do Auto Posto não pode ser excluída."}), 409
             if expense["recurrence_key"]:
                 connection.execute("DELETE FROM expenses WHERE recurrence_key=? AND user_id=?", (expense["recurrence_key"], user["id"]))
             else:
@@ -864,15 +1119,21 @@ def create_app(test_config: dict | None = None) -> Flask:
 
     @app.get("/api/v2/auto-posto")
     def api_auto_posto():
+        user_id = None
         with db() as connection:
             user, failure = api_user(connection)
             if failure:
                 return failure
-            snapshot = auto_posto_snapshot(connection, user["id"])
+            user_id = user["id"]
+        close_due_auto_posto_invoices(date.today(), user_id)
+        with db() as connection:
+            snapshot = auto_posto_snapshot(connection, user_id)
             rows = connection.execute(
-                """SELECT id,expense_type,fuel_type,description,amount_cents,occurred_on,odometer_km,notes,created_at
-                   FROM auto_posto_expenses WHERE user_id=? ORDER BY occurred_on DESC,id DESC""",
-                (user["id"],),
+                """SELECT a.id,a.expense_type,a.fuel_type,a.description,a.amount_cents,a.occurred_on,
+                          a.odometer_km,a.notes,a.created_at,a.invoice_id,i.reference_month,i.paid_at invoice_paid_at
+                   FROM auto_posto_expenses a LEFT JOIN auto_posto_invoices i ON i.id=a.invoice_id
+                   WHERE a.user_id=? ORDER BY a.occurred_on DESC,a.id DESC""",
+                (user_id,),
             ).fetchall()
         return jsonify({**snapshot, "expenses": [dict(row) for row in rows]})
 
@@ -889,15 +1150,22 @@ def create_app(test_config: dict | None = None) -> Flask:
             user, failure = api_user(connection)
             if failure:
                 return failure
-            spent_cents = connection.execute(
-                "SELECT COALESCE(SUM(amount_cents),0) FROM auto_posto_expenses WHERE user_id=?", (user["id"],)
-            ).fetchone()[0]
+            current_snapshot = auto_posto_snapshot(connection, user["id"])
+            try:
+                invoice_due_day = int(payload.get("invoice_due_day", current_snapshot["invoice_due_day"]))
+            except (TypeError, ValueError):
+                invoice_due_day = 0
+            if not 1 <= invoice_due_day <= 28:
+                return jsonify({"error": "Informe um dia de vencimento entre 1 e 28."}), 400
+            spent_cents = current_snapshot["spent_cents"]
             if limit_cents < spent_cents:
                 return jsonify({"error": "O limite não pode ser menor que o valor já utilizado."}), 409
             connection.execute(
-                """INSERT INTO auto_posto_accounts(user_id,limit_cents,updated_at) VALUES(?,?,CURRENT_TIMESTAMP)
-                   ON CONFLICT(user_id) DO UPDATE SET limit_cents=excluded.limit_cents,updated_at=CURRENT_TIMESTAMP""",
-                (user["id"], limit_cents),
+                """INSERT INTO auto_posto_accounts(user_id,limit_cents,invoice_due_day,updated_at)
+                   VALUES(?,?,?,CURRENT_TIMESTAMP)
+                   ON CONFLICT(user_id) DO UPDATE SET limit_cents=excluded.limit_cents,
+                     invoice_due_day=excluded.invoice_due_day,updated_at=CURRENT_TIMESTAMP""",
+                (user["id"], limit_cents, invoice_due_day),
             )
             snapshot = auto_posto_snapshot(connection, user["id"])
         return jsonify(snapshot)
@@ -910,7 +1178,7 @@ def create_app(test_config: dict | None = None) -> Flask:
         occurred_on = str(payload.get("occurred_on", date.today().isoformat()))
         amount_cents = api_amount(payload)
         try:
-            datetime.strptime(occurred_on, "%Y-%m-%d")
+            occurred_date = datetime.strptime(occurred_on, "%Y-%m-%d").date()
             odometer_km = int(payload["odometer_km"]) if payload.get("odometer_km") not in {None, ""} else None
         except (TypeError, ValueError):
             return jsonify({"error": "Informe uma data e quilometragem válidas."}), 400
@@ -918,6 +1186,8 @@ def create_app(test_config: dict | None = None) -> Flask:
             return jsonify({"error": "Preencha o tipo e o valor da despesa."}), 400
         if (expense_type == "fuel" and fuel_type not in AUTO_POSTO_FUELS) or (expense_type != "fuel" and fuel_type):
             return jsonify({"error": "Selecione Gasolina ou Etanol para o abastecimento."}), 400
+        if occurred_date < date.today().replace(day=1):
+            return jsonify({"error": "A fatura desse período já foi fechada; use uma data do mês atual."}), 409
         with db() as connection:
             user, failure = api_user(connection)
             if failure:
@@ -943,12 +1213,21 @@ def create_app(test_config: dict | None = None) -> Flask:
             user, failure = api_user(connection)
             if failure:
                 return failure
-            deleted = connection.execute(
-                "DELETE FROM auto_posto_expenses WHERE id=? AND user_id=?", (expense_id, user["id"])
-            )
-            if not deleted.rowcount:
+            item = connection.execute(
+                "SELECT id FROM auto_posto_expenses WHERE id=? AND user_id=?", (expense_id, user["id"])
+            ).fetchone()
+            if not item:
                 return jsonify({"error": "Despesa automotiva não encontrada."}), 404
-        return "", 204
+        return jsonify({"error": "Lançamentos do Auto Posto não podem ser excluídos; o limite retorna no pagamento da fatura."}), 409
+
+    @app.get("/api/v2/auto-posto/invoices/<int:invoice_id>/pdf")
+    def api_auto_posto_invoice_pdf(invoice_id: int):
+        with db() as connection:
+            user, failure = api_user(connection)
+            if failure:
+                return failure
+            user_id = user["id"]
+        return auto_posto_invoice_pdf_response(invoice_id, user_id)
 
     @app.post("/api/v2/notifications/dispatch")
     def dispatch_daily_notifications():
@@ -1018,7 +1297,7 @@ def create_app(test_config: dict | None = None) -> Flask:
         daily_time = request.form.get("daily_time", "09:00")
         if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", daily_time):
             flash("Informe um horário válido para a notificação.", "error")
-            return redirect(url_for("auto_posto"))
+            return redirect(url_for("expenses"))
         with db() as connection:
             connection.execute(
                 """INSERT INTO notification_preferences(user_id,daily_time,updated_at) VALUES(?,?,CURRENT_TIMESTAMP)
@@ -1026,7 +1305,7 @@ def create_app(test_config: dict | None = None) -> Flask:
                 (user_id, daily_time),
             )
         flash("Horário da notificação atualizado.", "success")
-        return redirect(url_for("auto_posto"))
+        return redirect(url_for("expenses"))
 
     @app.context_processor
     def inject_security():
@@ -1167,50 +1446,53 @@ def create_app(test_config: dict | None = None) -> Flask:
     @app.get("/auto-posto")
     def auto_posto():
         user_id = active_user_id()
+        close_due_auto_posto_invoices(date.today(), user_id)
         with db() as connection:
             snapshot = auto_posto_snapshot(connection, user_id)
             rows = connection.execute(
-                """SELECT * FROM auto_posto_expenses
-                   WHERE user_id=? ORDER BY occurred_on DESC,id DESC""", (user_id,)
+                """SELECT a.*,i.reference_month,i.paid_at invoice_paid_at
+                   FROM auto_posto_expenses a LEFT JOIN auto_posto_invoices i ON i.id=a.invoice_id
+                   WHERE a.user_id=? ORDER BY a.occurred_on DESC,a.id DESC""", (user_id,)
             ).fetchall()
-            preference = connection.execute(
-                "SELECT * FROM notification_preferences WHERE user_id=?", (user_id,)
-            ).fetchone()
-            subscription_count = connection.execute(
-                "SELECT COUNT(*) FROM push_subscriptions WHERE user_id=?", (user_id,)
-            ).fetchone()[0]
-        notification = dict(preference) if preference else {
-            "enabled": 0, "daily_time": "09:00", "timezone": "America/Sao_Paulo", "last_notified_on": None,
-        }
-        notification["active"] = bool(notification["enabled"] and subscription_count)
+            invoices = connection.execute(
+                """SELECT i.*,e.paid_at expense_paid_at
+                   FROM auto_posto_invoices i JOIN expenses e ON e.id=i.expense_id
+                   WHERE i.user_id=? ORDER BY i.reference_month DESC""", (user_id,)
+            ).fetchall()
         return render_template(
             "auto_posto.html",
             expenses=rows,
+            invoices=invoices,
             summary=snapshot,
-            notification=notification,
-            vapid_public_key=app.config.get("VAPID_PUBLIC_KEY", ""),
             today=date.today().isoformat(),
         )
+
+    @app.get("/auto-posto/invoices/<int:invoice_id>/pdf")
+    def download_auto_posto_invoice(invoice_id: int):
+        return auto_posto_invoice_pdf_response(invoice_id, active_user_id())
 
     @app.post("/auto-posto/limit")
     def update_auto_posto_limit():
         user_id = active_user_id()
         try:
             limit_cents = parse_amount_cents(request.form.get("limit", ""))
+            invoice_due_day = int(request.form.get("invoice_due_day", "10"))
+            if not 1 <= invoice_due_day <= 28:
+                raise ValueError("O vencimento deve ficar entre os dias 1 e 28.")
         except (InvalidOperation, ValueError):
-            flash("Informe um limite válido.", "error")
+            flash("Informe um limite válido e um dia de vencimento entre 1 e 28.", "error")
             return redirect(url_for("auto_posto"))
         with db() as connection:
-            spent_cents = connection.execute(
-                "SELECT COALESCE(SUM(amount_cents),0) FROM auto_posto_expenses WHERE user_id=?", (user_id,)
-            ).fetchone()[0]
+            spent_cents = auto_posto_snapshot(connection, user_id)["spent_cents"]
             if limit_cents < spent_cents:
                 flash(f"O limite não pode ficar abaixo dos {format_money_cents(spent_cents)} já utilizados.", "error")
                 return redirect(url_for("auto_posto"))
             connection.execute(
-                """INSERT INTO auto_posto_accounts(user_id,limit_cents,updated_at) VALUES(?,?,CURRENT_TIMESTAMP)
-                   ON CONFLICT(user_id) DO UPDATE SET limit_cents=excluded.limit_cents,updated_at=CURRENT_TIMESTAMP""",
-                (user_id, limit_cents),
+                """INSERT INTO auto_posto_accounts(user_id,limit_cents,invoice_due_day,updated_at)
+                   VALUES(?,?,?,CURRENT_TIMESTAMP)
+                   ON CONFLICT(user_id) DO UPDATE SET limit_cents=excluded.limit_cents,
+                     invoice_due_day=excluded.invoice_due_day,updated_at=CURRENT_TIMESTAMP""",
+                (user_id, limit_cents, invoice_due_day),
             )
         flash("Limite do Auto Posto atualizado.", "success")
         return redirect(url_for("auto_posto"))
@@ -1222,15 +1504,18 @@ def create_app(test_config: dict | None = None) -> Flask:
         fuel_type = request.form.get("fuel_type") or None
         try:
             amount_cents = parse_amount_cents(request.form.get("amount", ""))
-            occurred_on = datetime.strptime(request.form.get("occurred_on", ""), "%Y-%m-%d").date().isoformat()
+            occurred_date = datetime.strptime(request.form.get("occurred_on", ""), "%Y-%m-%d").date()
+            occurred_on = occurred_date.isoformat()
             odometer_raw = request.form.get("odometer_km", "").strip()
             odometer_km = int(odometer_raw) if odometer_raw else None
             if amount_cents <= 0 or expense_type not in AUTO_POSTO_TYPES or (odometer_km is not None and odometer_km < 0):
                 raise ValueError("Confira o tipo, o valor e a quilometragem.")
             if (expense_type == "fuel" and fuel_type not in AUTO_POSTO_FUELS) or (expense_type != "fuel" and fuel_type):
                 raise ValueError("Selecione Gasolina ou Etanol para o abastecimento.")
-        except (InvalidOperation, ValueError):
-            flash("Confira o tipo, o valor, a data e a quilometragem.", "error")
+            if occurred_date < date.today().replace(day=1):
+                raise ValueError("A fatura desse período já foi fechada; use uma data do mês atual.")
+        except (InvalidOperation, ValueError) as exc:
+            flash(str(exc) or "Confira o tipo, o valor, a data e a quilometragem.", "error")
             return redirect(url_for("auto_posto"))
 
         with db() as connection:
@@ -1254,12 +1539,13 @@ def create_app(test_config: dict | None = None) -> Flask:
     def delete_auto_posto_expense(expense_id: int):
         user_id = active_user_id()
         with db() as connection:
-            deleted = connection.execute(
-                "DELETE FROM auto_posto_expenses WHERE id=? AND user_id=?", (expense_id, user_id)
-            )
+            item = connection.execute(
+                "SELECT id FROM auto_posto_expenses WHERE id=? AND user_id=?", (expense_id, user_id)
+            ).fetchone()
         flash(
-            "Despesa excluída; o valor voltou ao limite disponível." if deleted.rowcount else "Despesa automotiva não encontrada.",
-            "success" if deleted.rowcount else "error",
+            "Lançamentos do Auto Posto não podem ser excluídos; o limite retorna apenas no pagamento da fatura."
+            if item else "Despesa automotiva não encontrada.",
+            "error",
         )
         return redirect(url_for("auto_posto"))
 
@@ -1317,6 +1603,7 @@ def create_app(test_config: dict | None = None) -> Flask:
     @app.route("/expenses", methods=["GET", "POST"])
     def expenses():
         user_id = active_user_id()
+        close_due_auto_posto_invoices(date.today(), user_id)
         if request.method == "POST":
             try:
                 installment_amount = Decimal(request.form["amount"].replace(",", "."))
@@ -1349,8 +1636,11 @@ def create_app(test_config: dict | None = None) -> Flask:
         status_filter = request.args.get("status", "all")
         with db() as connection:
             rows = connection.execute(
-                """SELECT e.*, c.name category_name, c.color FROM expenses e
-                   LEFT JOIN categories c ON c.id=e.category_id WHERE e.user_id=? ORDER BY e.due_on, e.id DESC""",
+                """SELECT e.*,c.name category_name,c.color,i.id auto_posto_invoice_id,i.reference_month
+                   FROM expenses e
+                   LEFT JOIN categories c ON c.id=e.category_id
+                   LEFT JOIN auto_posto_invoices i ON i.expense_id=e.id
+                   WHERE e.user_id=? ORDER BY e.due_on,e.id DESC""",
                 (user_id,)
             ).fetchall()
             categories = connection.execute("SELECT * FROM categories WHERE user_id=? ORDER BY name", (user_id,)).fetchall()
@@ -1362,13 +1652,26 @@ def create_app(test_config: dict | None = None) -> Flask:
             counts[item["display_status"]] += 1
             if status_filter == "all" or item["display_status"] == status_filter:
                 items.append(item)
-        return render_template("expenses.html", expenses=items, status_filter=status_filter, counts=counts, categories=categories, today=today)
+        return render_template(
+            "expenses.html",
+            expenses=items,
+            status_filter=status_filter,
+            counts=counts,
+            categories=categories,
+            today=today,
+            notification=notification_state(user_id),
+            vapid_public_key=app.config.get("VAPID_PUBLIC_KEY", ""),
+        )
 
     @app.post("/expenses/<int:transaction_id>/pay")
     def pay_expense(transaction_id: int):
         user_id = active_user_id()
         with db() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             expense = connection.execute("SELECT * FROM expenses WHERE id=? AND user_id=?", (transaction_id, user_id)).fetchone()
+            invoice = connection.execute(
+                "SELECT * FROM auto_posto_invoices WHERE expense_id=? AND user_id=?", (transaction_id, user_id)
+            ).fetchone()
             balance = connection.execute("SELECT COALESCE(SUM(CASE WHEN type='income' THEN amount_cents ELSE -amount_cents END),0) FROM transactions WHERE user_id=?", (user_id,)).fetchone()[0]
             if not expense or expense["paid_at"]:
                 flash("Essa despesa nÃ£o estÃ¡ disponÃ­vel para pagamento.", "error")
@@ -1383,6 +1686,13 @@ def create_app(test_config: dict | None = None) -> Flask:
             connection.execute("UPDATE expenses SET paid_at=?, installments_paid=? WHERE id=? AND user_id=?", (paid_at, next_installment, transaction_id, user_id))
             connection.execute("""INSERT INTO transactions(user_id,description,amount_cents,type,category_id,occurred_on,notes,source,expense_id)
                                   VALUES(?,?,?,'expense',?,?,?,'expense_payment',?)""", (user_id, f"Pagamento: {expense['description']} (parcela {next_installment}/{expense['installment_count']})", installment_amount, expense["category_id"], now.date().isoformat(), "Pagamento de parcela", transaction_id))
+            if invoice and paid_at:
+                connection.execute(
+                    "UPDATE auto_posto_invoices SET paid_at=? WHERE id=? AND user_id=?",
+                    (paid_at, invoice["id"], user_id),
+                )
+        if invoice and paid_at:
+            return auto_posto_invoice_pdf_response(invoice["id"], user_id)
         flash("Parcela paga com sucesso.", "success")
         return redirect(url_for("expenses"))
 
@@ -1391,6 +1701,9 @@ def create_app(test_config: dict | None = None) -> Flask:
         user_id = active_user_id()
         with db() as connection:
             expense = connection.execute("SELECT * FROM expenses WHERE id=? AND user_id=?", (transaction_id, user_id)).fetchone()
+            invoice = connection.execute(
+                "SELECT id FROM auto_posto_invoices WHERE expense_id=? AND user_id=?", (transaction_id, user_id)
+            ).fetchone()
             if not expense or expense["installments_paid"] <= 0:
                 flash("A despesa ainda nÃ£o foi paga.", "error")
                 return redirect(url_for("expenses"))
@@ -1400,6 +1713,11 @@ def create_app(test_config: dict | None = None) -> Flask:
             connection.execute("UPDATE expenses SET paid_at=NULL, installments_paid=? WHERE id=? AND user_id=?", (restored_installment - 1, transaction_id, user_id))
             connection.execute("""INSERT INTO transactions(user_id,description,amount_cents,type,category_id,occurred_on,notes,source,expense_id)
                                   VALUES(?,?,?,'income',?,?,?,'expense_restore',?)""", (user_id, f"Estorno: {expense['description']} (parcela {restored_installment}/{expense['installment_count']})", installment_amount, expense["category_id"], now.date().isoformat(), "RestauraÃ§Ã£o de parcela", transaction_id))
+            if invoice:
+                connection.execute(
+                    "UPDATE auto_posto_invoices SET paid_at=NULL WHERE id=? AND user_id=?",
+                    (invoice["id"], user_id),
+                )
         flash("Parcela restaurada com sucesso.", "success")
         return redirect(url_for("expenses"))
 
@@ -1407,7 +1725,15 @@ def create_app(test_config: dict | None = None) -> Flask:
     def delete_expense(transaction_id: int):
         user_id = active_user_id()
         with db() as connection:
-            expense = connection.execute("SELECT recurrence_key FROM expenses WHERE id=? AND user_id=?", (transaction_id, user_id)).fetchone()
+            expense = connection.execute(
+                """SELECT e.recurrence_key,i.id auto_posto_invoice_id
+                   FROM expenses e LEFT JOIN auto_posto_invoices i ON i.expense_id=e.id
+                   WHERE e.id=? AND e.user_id=?""",
+                (transaction_id, user_id),
+            ).fetchone()
+            if expense and expense["auto_posto_invoice_id"]:
+                flash("A fatura do Auto Posto não pode ser excluída; pague ou estorne o pagamento.", "error")
+                return redirect(url_for("expenses"))
             if expense and expense["recurrence_key"]:
                 connection.execute("DELETE FROM expenses WHERE recurrence_key=? AND user_id=?", (expense["recurrence_key"], user_id))
                 flash("Despesa e repetiÃ§Ã£o mensal excluÃ­das.", "success")
@@ -1504,6 +1830,7 @@ def create_app(test_config: dict | None = None) -> Flask:
                 "expenses": [dict(r) for r in connection.execute("SELECT * FROM expenses WHERE user_id=?", (user_id,))],
                 "auto_posto_account": [dict(r) for r in connection.execute("SELECT * FROM auto_posto_accounts WHERE user_id=?", (user_id,))],
                 "auto_posto_expenses": [dict(r) for r in connection.execute("SELECT * FROM auto_posto_expenses WHERE user_id=?", (user_id,))],
+                "auto_posto_invoices": [dict(r) for r in connection.execute("SELECT * FROM auto_posto_invoices WHERE user_id=?", (user_id,))],
                 "notification_preferences": [dict(r) for r in connection.execute("SELECT * FROM notification_preferences WHERE user_id=?", (user_id,))],
             }
         response = app.response_class(json.dumps(payload, ensure_ascii=False, indent=2), mimetype="application/json")

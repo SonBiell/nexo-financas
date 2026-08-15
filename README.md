@@ -13,13 +13,14 @@ Aplicação web pessoal para controlar carteira, entradas, saídas, contas a pag
 - Exportação de backup em JSON.
 - Layout responsivo em dark mode.
 - Aba **Auto Posto** com limite independente, saldo disponível e histórico de abastecimento, troca de óleo e manutenção.
-- Notificações Web Push diárias, configuráveis por usuário, para desktop e PWA instalada no celular.
+- Faturas mensais do Auto Posto integradas a Despesas, com comprovante detalhado em PDF após o pagamento.
+- Notificações Web Push diárias, configuráveis por usuário, para despesas próximas do vencimento ou atrasadas, em desktop e PWA instalada no celular.
 
 ## Auto Posto e notificações
 
-O limite do Auto Posto não altera a carteira principal. Cada despesa automotiva reduz o valor disponível imediatamente; ao excluir o lançamento, o valor volta para o limite. O limite pode ser editado, mas nunca para um valor inferior ao total já utilizado.
+O limite do Auto Posto não altera a carteira principal. Cada despesa automotiva reduz o valor disponível imediatamente e os lançamentos não podem ser excluídos para liberar limite. No dia 1 de cada mês, o período anterior é fechado em uma fatura e incluído automaticamente na aba **Despesas**. O limite só é restaurado quando essa fatura é paga; o pagamento também gera um PDF com todos os gastos do período. O limite e o dia de vencimento podem ser editados, mas o limite nunca pode ficar abaixo do total ainda comprometido.
 
-As chaves VAPID de Web Push são geradas automaticamente na mesma pasta privada do banco e não entram no Git. Em produção, o agendador interno fica ativo por padrão e envia no máximo um lembrete por usuário a cada dia. As configurações opcionais são:
+As chaves VAPID de Web Push são geradas automaticamente na mesma pasta privada do banco e não entram no Git. Em produção, o agendador interno fica ativo por padrão e envia no máximo um alerta relevante por usuário a cada dia. Ele reúne despesas vencidas e as que vencem nos próximos sete dias; no dia 1, também avisa sobre o fechamento da fatura do Auto Posto. As configurações opcionais são:
 
 - `ENABLE_NOTIFICATION_SCHEDULER=1`: ativa a verificação periódica no servidor.
 - `VAPID_SUBJECT=mailto:seu-email@example.com`: contato do responsável pelas mensagens Push.
