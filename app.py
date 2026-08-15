@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 import hashlib
 import calendar
@@ -7,16 +8,89 @@ import os
 import re
 import secrets
 import sqlite3
+import threading
+import time
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 from flask import Flask, abort, flash, jsonify, redirect, render_template, request, session, url_for
+from pywebpush import WebPushException, webpush
 from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 
 BASE_DIR = Path(__file__).resolve().parent
+AUTO_POSTO_TYPES = {"fuel", "oil_change", "maintenance"}
+AUTO_POSTO_FUELS = {"gasoline", "ethanol"}
+_NOTIFICATION_SCHEDULERS_STARTED: set[str] = set()
+
+
+def format_money_cents(value: int | None) -> str:
+    amount = (value or 0) / 100
+    return f"R$ {amount:,.2f}".replace(",", "_").replace(".", ",").replace("_", ".")
+
+
+def public_vapid_key(private_key: ec.EllipticCurvePrivateKey) -> str:
+    numbers = private_key.public_key().public_numbers()
+    raw_key = b"\x04" + numbers.x.to_bytes(32, "big") + numbers.y.to_bytes(32, "big")
+    return base64.urlsafe_b64encode(raw_key).rstrip(b"=").decode("ascii")
+
+
+def configure_vapid_keys(app: Flask) -> None:
+    configured_private = app.config.get("VAPID_PRIVATE_KEY")
+    configured_public = app.config.get("VAPID_PUBLIC_KEY")
+    if configured_private and configured_public:
+        return
+    if app.config.get("TESTING"):
+        return
+
+    key_directory = Path(app.config["DATABASE"]).parent
+    private_path = key_directory / "vapid_private.pem"
+    public_path = key_directory / "vapid_public.txt"
+    if configured_private:
+        private_value = str(configured_private)
+        if "BEGIN PRIVATE KEY" in private_value or "BEGIN EC PRIVATE KEY" in private_value:
+            private_bytes = private_value.replace("\\n", "\n").encode()
+        else:
+            private_bytes = Path(private_value).read_bytes()
+        private_key = serialization.load_pem_private_key(private_bytes, password=None)
+        app.config["VAPID_PRIVATE_KEY"] = configured_private
+        app.config["VAPID_PUBLIC_KEY"] = public_vapid_key(private_key)
+        return
+
+    lock_path = key_directory / ".vapid-key-generation.lock"
+    lock_handle = None
+    deadline = time.monotonic() + 10
+    while lock_handle is None and (not private_path.exists() or not public_path.exists()):
+        try:
+            lock_handle = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            if time.monotonic() >= deadline:
+                raise RuntimeError("Não foi possível concluir a geração das chaves de notificação.")
+            time.sleep(0.05)
+    if lock_handle is not None:
+        try:
+            if not private_path.exists():
+                private_key = ec.generate_private_key(ec.SECP256R1())
+                private_path.write_bytes(private_key.private_bytes(
+                    encoding=serialization.Encoding.PEM,
+                    format=serialization.PrivateFormat.PKCS8,
+                    encryption_algorithm=serialization.NoEncryption(),
+                ))
+                private_path.chmod(0o600)
+            else:
+                private_key = serialization.load_pem_private_key(private_path.read_bytes(), password=None)
+            if not public_path.exists():
+                public_path.write_text(public_vapid_key(private_key), encoding="ascii")
+        finally:
+            os.close(lock_handle)
+            lock_path.unlink(missing_ok=True)
+    app.config["VAPID_PRIVATE_KEY"] = str(private_path)
+    app.config["VAPID_PUBLIC_KEY"] = public_path.read_text(encoding="ascii").strip()
 
 
 class ClosingConnection(sqlite3.Connection):
@@ -42,6 +116,14 @@ def create_app(test_config: dict | None = None) -> Flask:
         SESSION_COOKIE_SAMESITE="Lax",
         SESSION_COOKIE_SECURE=production or os.environ.get("FINANCE_HTTPS", "0") == "1",
         PERMANENT_SESSION_LIFETIME=timedelta(days=30),
+        VAPID_PRIVATE_KEY=os.environ.get("VAPID_PRIVATE_KEY"),
+        VAPID_PUBLIC_KEY=os.environ.get("VAPID_PUBLIC_KEY"),
+        VAPID_SUBJECT=os.environ.get("VAPID_SUBJECT", "mailto:noreply@nexo.local"),
+        NOTIFICATION_TASK_TOKEN=os.environ.get("NOTIFICATION_TASK_TOKEN"),
+        ENABLE_NOTIFICATION_SCHEDULER=(
+            os.environ.get("ENABLE_NOTIFICATION_SCHEDULER", "1" if production else "0") == "1"
+        ),
+        NOTIFICATION_POLL_SECONDS=max(15, int(os.environ.get("NOTIFICATION_POLL_SECONDS", "60"))),
     )
     if test_config:
         app.config.update(test_config)
@@ -49,6 +131,7 @@ def create_app(test_config: dict | None = None) -> Flask:
         app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 
     Path(app.config["DATABASE"]).parent.mkdir(parents=True, exist_ok=True)
+    configure_vapid_keys(app)
 
     def db() -> sqlite3.Connection:
         connection = sqlite3.connect(app.config["DATABASE"], factory=ClosingConnection)
@@ -253,6 +336,105 @@ def create_app(test_config: dict | None = None) -> Flask:
                            ) VALUES(?,?,?,?,?,1,?,1,?,?)""",
                         (user_id, item["description"], item["amount_cents"], item["category_id"], latest_due, item["notes"], item["recurrence_key"], preferred_day),
                     )
+
+    def auto_posto_snapshot(connection: sqlite3.Connection, user_id: int) -> dict:
+        account = connection.execute(
+            "SELECT limit_cents FROM auto_posto_accounts WHERE user_id=?", (user_id,)
+        ).fetchone()
+        limit_cents = int(account["limit_cents"]) if account else 0
+        spent_cents = int(connection.execute(
+            "SELECT COALESCE(SUM(amount_cents),0) FROM auto_posto_expenses WHERE user_id=?", (user_id,)
+        ).fetchone()[0])
+        return {
+            "limit_cents": limit_cents,
+            "spent_cents": spent_cents,
+            "available_cents": max(0, limit_cents - spent_cents),
+            "usage_percent": min(100, round(spent_cents / limit_cents * 100)) if limit_cents else 0,
+        }
+
+    def parse_amount_cents(raw_value: str) -> int:
+        normalized = str(raw_value).strip().replace(".", "").replace(",", ".")
+        value = Decimal(normalized)
+        if value < 0:
+            raise ValueError("O valor não pode ser negativo.")
+        return int(value * 100)
+
+    def push_subscription_payload(row: sqlite3.Row) -> dict:
+        return {
+            "endpoint": row["endpoint"],
+            "keys": {"p256dh": row["p256dh"], "auth": row["auth"]},
+        }
+
+    def send_due_notifications(now_utc: datetime | None = None, force: bool = False) -> dict:
+        if not app.config.get("VAPID_PRIVATE_KEY"):
+            return {"users": 0, "sent": 0, "failed": 0, "available": False}
+        current_utc = now_utc or datetime.now(ZoneInfo("UTC"))
+        with db() as connection:
+            preferences = connection.execute(
+                """SELECT p.* FROM notification_preferences p
+                   WHERE p.enabled=1 AND EXISTS(
+                     SELECT 1 FROM push_subscriptions s WHERE s.user_id=p.user_id
+                   )"""
+            ).fetchall()
+
+        result = {"users": 0, "sent": 0, "failed": 0, "available": True}
+        for preference in preferences:
+            try:
+                local_now = current_utc.astimezone(ZoneInfo(preference["timezone"]))
+            except ZoneInfoNotFoundError:
+                local_now = current_utc.astimezone(ZoneInfo("America/Sao_Paulo"))
+            local_day = local_now.date().isoformat()
+            if not force and local_now.strftime("%H:%M") < preference["daily_time"]:
+                continue
+            with db() as connection:
+                claim = connection.execute(
+                    """UPDATE notification_preferences SET last_notified_on=?,updated_at=CURRENT_TIMESTAMP
+                       WHERE user_id=? AND enabled=1 AND COALESCE(last_notified_on,'')<>?""",
+                    (local_day, preference["user_id"], local_day),
+                )
+                if not claim.rowcount:
+                    continue
+                subscriptions = connection.execute(
+                    "SELECT * FROM push_subscriptions WHERE user_id=?", (preference["user_id"],)
+                ).fetchall()
+                snapshot = auto_posto_snapshot(connection, preference["user_id"])
+
+            result["users"] += 1
+            message = {
+                "title": "Nexo · lembrete diário",
+                "body": f"Auto Posto: {format_money_cents(snapshot['available_cents'])} disponíveis. Registre os gastos do dia.",
+                "url": "/auto-posto",
+                "tag": f"nexo-daily-{local_day}",
+            }
+            delivered = 0
+            for subscription in subscriptions:
+                try:
+                    webpush(
+                        subscription_info=push_subscription_payload(subscription),
+                        data=json.dumps(message, ensure_ascii=False),
+                        vapid_private_key=app.config["VAPID_PRIVATE_KEY"],
+                        vapid_claims={"sub": app.config["VAPID_SUBJECT"]},
+                        ttl=86400,
+                    )
+                    delivered += 1
+                    result["sent"] += 1
+                except WebPushException as exc:
+                    result["failed"] += 1
+                    status_code = getattr(getattr(exc, "response", None), "status_code", None)
+                    if status_code in {404, 410}:
+                        with db() as connection:
+                            connection.execute("DELETE FROM push_subscriptions WHERE id=?", (subscription["id"],))
+                except Exception:
+                    result["failed"] += 1
+                    app.logger.exception("Falha ao enviar Web Push para a assinatura %s", subscription["id"])
+            if not delivered:
+                with db() as connection:
+                    connection.execute(
+                        """UPDATE notification_preferences SET last_notified_on=?
+                           WHERE user_id=? AND last_notified_on=?""",
+                        (preference["last_notified_on"], preference["user_id"], local_day),
+                    )
+        return result
 
     def csrf_token() -> str:
         if "csrf_token" not in session:
@@ -680,6 +862,172 @@ def create_app(test_config: dict | None = None) -> Flask:
                 connection.execute("DELETE FROM expenses WHERE id=? AND user_id=?", (expense_id, user["id"]))
         return "", 204
 
+    @app.get("/api/v2/auto-posto")
+    def api_auto_posto():
+        with db() as connection:
+            user, failure = api_user(connection)
+            if failure:
+                return failure
+            snapshot = auto_posto_snapshot(connection, user["id"])
+            rows = connection.execute(
+                """SELECT id,expense_type,fuel_type,description,amount_cents,occurred_on,odometer_km,notes,created_at
+                   FROM auto_posto_expenses WHERE user_id=? ORDER BY occurred_on DESC,id DESC""",
+                (user["id"],),
+            ).fetchall()
+        return jsonify({**snapshot, "expenses": [dict(row) for row in rows]})
+
+    @app.put("/api/v2/auto-posto/limit")
+    def api_auto_posto_limit():
+        payload = request.get_json(silent=True) or {}
+        try:
+            limit_cents = int(payload.get("limit_cents", -1))
+        except (TypeError, ValueError):
+            limit_cents = -1
+        if limit_cents < 0:
+            return jsonify({"error": "Informe um limite válido."}), 400
+        with db() as connection:
+            user, failure = api_user(connection)
+            if failure:
+                return failure
+            spent_cents = connection.execute(
+                "SELECT COALESCE(SUM(amount_cents),0) FROM auto_posto_expenses WHERE user_id=?", (user["id"],)
+            ).fetchone()[0]
+            if limit_cents < spent_cents:
+                return jsonify({"error": "O limite não pode ser menor que o valor já utilizado."}), 409
+            connection.execute(
+                """INSERT INTO auto_posto_accounts(user_id,limit_cents,updated_at) VALUES(?,?,CURRENT_TIMESTAMP)
+                   ON CONFLICT(user_id) DO UPDATE SET limit_cents=excluded.limit_cents,updated_at=CURRENT_TIMESTAMP""",
+                (user["id"], limit_cents),
+            )
+            snapshot = auto_posto_snapshot(connection, user["id"])
+        return jsonify(snapshot)
+
+    @app.post("/api/v2/auto-posto/expenses")
+    def api_auto_posto_expense_create():
+        payload = request.get_json(silent=True) or {}
+        expense_type = str(payload.get("expense_type", ""))
+        fuel_type = str(payload.get("fuel_type", "")) or None
+        occurred_on = str(payload.get("occurred_on", date.today().isoformat()))
+        amount_cents = api_amount(payload)
+        try:
+            datetime.strptime(occurred_on, "%Y-%m-%d")
+            odometer_km = int(payload["odometer_km"]) if payload.get("odometer_km") not in {None, ""} else None
+        except (TypeError, ValueError):
+            return jsonify({"error": "Informe uma data e quilometragem válidas."}), 400
+        if expense_type not in AUTO_POSTO_TYPES or not amount_cents or (odometer_km is not None and odometer_km < 0):
+            return jsonify({"error": "Preencha o tipo e o valor da despesa."}), 400
+        if (expense_type == "fuel" and fuel_type not in AUTO_POSTO_FUELS) or (expense_type != "fuel" and fuel_type):
+            return jsonify({"error": "Selecione Gasolina ou Etanol para o abastecimento."}), 400
+        with db() as connection:
+            user, failure = api_user(connection)
+            if failure:
+                return failure
+            connection.execute("BEGIN IMMEDIATE")
+            snapshot = auto_posto_snapshot(connection, user["id"])
+            if amount_cents > snapshot["available_cents"]:
+                missing = amount_cents - snapshot["available_cents"]
+                return jsonify({"error": f"Limite insuficiente. Faltam {format_money_cents(missing)}."}), 409
+            cursor = connection.execute(
+                """INSERT INTO auto_posto_expenses(
+                     user_id,expense_type,fuel_type,description,amount_cents,occurred_on,odometer_km,notes
+                   ) VALUES(?,?,?,?,?,?,?,?)""",
+                (user["id"], expense_type, fuel_type, " ".join(str(payload.get("description", "")).split()),
+                 amount_cents, occurred_on, odometer_km, str(payload.get("notes", "")).strip()),
+            )
+            snapshot = auto_posto_snapshot(connection, user["id"])
+        return jsonify({"id": cursor.lastrowid, **snapshot}), 201
+
+    @app.delete("/api/v2/auto-posto/expenses/<int:expense_id>")
+    def api_auto_posto_expense_delete(expense_id: int):
+        with db() as connection:
+            user, failure = api_user(connection)
+            if failure:
+                return failure
+            deleted = connection.execute(
+                "DELETE FROM auto_posto_expenses WHERE id=? AND user_id=?", (expense_id, user["id"])
+            )
+            if not deleted.rowcount:
+                return jsonify({"error": "Despesa automotiva não encontrada."}), 404
+        return "", 204
+
+    @app.post("/api/v2/notifications/dispatch")
+    def dispatch_daily_notifications():
+        expected = app.config.get("NOTIFICATION_TASK_TOKEN")
+        received = request.headers.get("X-Notification-Token", "")
+        authorization = request.headers.get("Authorization", "")
+        if authorization.startswith("Bearer "):
+            received = authorization[7:].strip()
+        if not expected or not received or not secrets.compare_digest(received, expected):
+            return jsonify({"error": "Credencial da tarefa inválida."}), 401
+        return jsonify(send_due_notifications(force=request.args.get("force") == "1"))
+
+    @app.post("/notifications/subscribe")
+    def subscribe_notifications():
+        user_id = active_user_id()
+        payload = request.get_json(silent=True) or {}
+        subscription = payload.get("subscription") or payload
+        keys = subscription.get("keys") or {}
+        endpoint = str(subscription.get("endpoint", "")).strip()
+        p256dh, auth = str(keys.get("p256dh", "")).strip(), str(keys.get("auth", "")).strip()
+        timezone_name = str(payload.get("timezone", "America/Sao_Paulo"))
+        try:
+            ZoneInfo(timezone_name)
+        except ZoneInfoNotFoundError:
+            timezone_name = "America/Sao_Paulo"
+        if not endpoint or not p256dh or not auth or (not app.config.get("TESTING") and not endpoint.startswith("https://")):
+            return jsonify({"error": "Assinatura de notificação inválida."}), 400
+        with db() as connection:
+            connection.execute(
+                """INSERT INTO push_subscriptions(user_id,endpoint,p256dh,auth,updated_at)
+                   VALUES(?,?,?,?,CURRENT_TIMESTAMP)
+                   ON CONFLICT(endpoint) DO UPDATE SET user_id=excluded.user_id,p256dh=excluded.p256dh,
+                     auth=excluded.auth,updated_at=CURRENT_TIMESTAMP""",
+                (user_id, endpoint, p256dh, auth),
+            )
+            connection.execute(
+                """INSERT INTO notification_preferences(user_id,enabled,timezone,updated_at)
+                   VALUES(?,1,?,CURRENT_TIMESTAMP)
+                   ON CONFLICT(user_id) DO UPDATE SET enabled=1,timezone=excluded.timezone,updated_at=CURRENT_TIMESTAMP""",
+                (user_id, timezone_name),
+            )
+        return jsonify({"enabled": True})
+
+    @app.post("/notifications/unsubscribe")
+    def unsubscribe_notifications():
+        user_id = active_user_id()
+        payload = request.get_json(silent=True) or {}
+        endpoint = str(payload.get("endpoint", "")).strip()
+        with db() as connection:
+            if endpoint:
+                connection.execute("DELETE FROM push_subscriptions WHERE endpoint=? AND user_id=?", (endpoint, user_id))
+            else:
+                connection.execute("DELETE FROM push_subscriptions WHERE user_id=?", (user_id,))
+            remaining = connection.execute(
+                "SELECT COUNT(*) FROM push_subscriptions WHERE user_id=?", (user_id,)
+            ).fetchone()[0]
+            if not remaining:
+                connection.execute(
+                    "UPDATE notification_preferences SET enabled=0,updated_at=CURRENT_TIMESTAMP WHERE user_id=?",
+                    (user_id,),
+                )
+        return jsonify({"enabled": bool(remaining)})
+
+    @app.post("/notifications/preferences")
+    def update_notification_preferences():
+        user_id = active_user_id()
+        daily_time = request.form.get("daily_time", "09:00")
+        if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", daily_time):
+            flash("Informe um horário válido para a notificação.", "error")
+            return redirect(url_for("auto_posto"))
+        with db() as connection:
+            connection.execute(
+                """INSERT INTO notification_preferences(user_id,daily_time,updated_at) VALUES(?,?,CURRENT_TIMESTAMP)
+                   ON CONFLICT(user_id) DO UPDATE SET daily_time=excluded.daily_time,updated_at=CURRENT_TIMESTAMP""",
+                (user_id, daily_time),
+            )
+        flash("Horário da notificação atualizado.", "success")
+        return redirect(url_for("auto_posto"))
+
     @app.context_processor
     def inject_security():
         return {"csrf_token": csrf_token, "logged_in": "user_id" in session, "current_username": session.get("username"), "current_full_name": session.get("full_name", session.get("username"))}
@@ -759,8 +1107,7 @@ def create_app(test_config: dict | None = None) -> Flask:
 
     @app.template_filter("money")
     def money(value: int | None) -> str:
-        amount = (value or 0) / 100
-        return f"R$ {amount:,.2f}".replace(",", "_").replace(".", ",").replace("_", ".")
+        return format_money_cents(value)
 
     @app.context_processor
     def inject_year():
@@ -816,6 +1163,105 @@ def create_app(test_config: dict | None = None) -> Flask:
                 (due_soon_limit.isoformat(), user_id, today.isoformat()),
             ).fetchall()
         return render_template("dashboard.html", month=month, totals=totals, recent=recent, breakdown=breakdown, wallet=wallet, expense_overview=expense_overview, urgent_expenses=urgent_expenses, today=today.isoformat())
+
+    @app.get("/auto-posto")
+    def auto_posto():
+        user_id = active_user_id()
+        with db() as connection:
+            snapshot = auto_posto_snapshot(connection, user_id)
+            rows = connection.execute(
+                """SELECT * FROM auto_posto_expenses
+                   WHERE user_id=? ORDER BY occurred_on DESC,id DESC""", (user_id,)
+            ).fetchall()
+            preference = connection.execute(
+                "SELECT * FROM notification_preferences WHERE user_id=?", (user_id,)
+            ).fetchone()
+            subscription_count = connection.execute(
+                "SELECT COUNT(*) FROM push_subscriptions WHERE user_id=?", (user_id,)
+            ).fetchone()[0]
+        notification = dict(preference) if preference else {
+            "enabled": 0, "daily_time": "09:00", "timezone": "America/Sao_Paulo", "last_notified_on": None,
+        }
+        notification["active"] = bool(notification["enabled"] and subscription_count)
+        return render_template(
+            "auto_posto.html",
+            expenses=rows,
+            summary=snapshot,
+            notification=notification,
+            vapid_public_key=app.config.get("VAPID_PUBLIC_KEY", ""),
+            today=date.today().isoformat(),
+        )
+
+    @app.post("/auto-posto/limit")
+    def update_auto_posto_limit():
+        user_id = active_user_id()
+        try:
+            limit_cents = parse_amount_cents(request.form.get("limit", ""))
+        except (InvalidOperation, ValueError):
+            flash("Informe um limite válido.", "error")
+            return redirect(url_for("auto_posto"))
+        with db() as connection:
+            spent_cents = connection.execute(
+                "SELECT COALESCE(SUM(amount_cents),0) FROM auto_posto_expenses WHERE user_id=?", (user_id,)
+            ).fetchone()[0]
+            if limit_cents < spent_cents:
+                flash(f"O limite não pode ficar abaixo dos {format_money_cents(spent_cents)} já utilizados.", "error")
+                return redirect(url_for("auto_posto"))
+            connection.execute(
+                """INSERT INTO auto_posto_accounts(user_id,limit_cents,updated_at) VALUES(?,?,CURRENT_TIMESTAMP)
+                   ON CONFLICT(user_id) DO UPDATE SET limit_cents=excluded.limit_cents,updated_at=CURRENT_TIMESTAMP""",
+                (user_id, limit_cents),
+            )
+        flash("Limite do Auto Posto atualizado.", "success")
+        return redirect(url_for("auto_posto"))
+
+    @app.post("/auto-posto/expenses")
+    def create_auto_posto_expense():
+        user_id = active_user_id()
+        expense_type = request.form.get("expense_type", "")
+        fuel_type = request.form.get("fuel_type") or None
+        try:
+            amount_cents = parse_amount_cents(request.form.get("amount", ""))
+            occurred_on = datetime.strptime(request.form.get("occurred_on", ""), "%Y-%m-%d").date().isoformat()
+            odometer_raw = request.form.get("odometer_km", "").strip()
+            odometer_km = int(odometer_raw) if odometer_raw else None
+            if amount_cents <= 0 or expense_type not in AUTO_POSTO_TYPES or (odometer_km is not None and odometer_km < 0):
+                raise ValueError("Confira o tipo, o valor e a quilometragem.")
+            if (expense_type == "fuel" and fuel_type not in AUTO_POSTO_FUELS) or (expense_type != "fuel" and fuel_type):
+                raise ValueError("Selecione Gasolina ou Etanol para o abastecimento.")
+        except (InvalidOperation, ValueError):
+            flash("Confira o tipo, o valor, a data e a quilometragem.", "error")
+            return redirect(url_for("auto_posto"))
+
+        with db() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            snapshot = auto_posto_snapshot(connection, user_id)
+            if amount_cents > snapshot["available_cents"]:
+                missing = amount_cents - snapshot["available_cents"]
+                flash(f"Limite insuficiente. Faltam {format_money_cents(missing)} para este lançamento.", "error")
+                return redirect(url_for("auto_posto"))
+            connection.execute(
+                """INSERT INTO auto_posto_expenses(
+                     user_id,expense_type,fuel_type,description,amount_cents,occurred_on,odometer_km,notes
+                   ) VALUES(?,?,?,?,?,?,?,?)""",
+                (user_id, expense_type, fuel_type, " ".join(request.form.get("description", "").split()),
+                 amount_cents, occurred_on, odometer_km, request.form.get("notes", "").strip()),
+            )
+        flash("Despesa automotiva registrada e descontada do limite.", "success")
+        return redirect(url_for("auto_posto"))
+
+    @app.post("/auto-posto/expenses/<int:expense_id>/delete")
+    def delete_auto_posto_expense(expense_id: int):
+        user_id = active_user_id()
+        with db() as connection:
+            deleted = connection.execute(
+                "DELETE FROM auto_posto_expenses WHERE id=? AND user_id=?", (expense_id, user_id)
+            )
+        flash(
+            "Despesa excluída; o valor voltou ao limite disponível." if deleted.rowcount else "Despesa automotiva não encontrada.",
+            "success" if deleted.rowcount else "error",
+        )
+        return redirect(url_for("auto_posto"))
 
     @app.route("/transactions", methods=["GET", "POST"])
     def transactions():
@@ -1056,10 +1502,32 @@ def create_app(test_config: dict | None = None) -> Flask:
                 "categories": [dict(r) for r in connection.execute("SELECT * FROM categories WHERE user_id=?", (user_id,))],
                 "transactions": [dict(r) for r in connection.execute("SELECT * FROM transactions WHERE user_id=?", (user_id,))],
                 "expenses": [dict(r) for r in connection.execute("SELECT * FROM expenses WHERE user_id=?", (user_id,))],
+                "auto_posto_account": [dict(r) for r in connection.execute("SELECT * FROM auto_posto_accounts WHERE user_id=?", (user_id,))],
+                "auto_posto_expenses": [dict(r) for r in connection.execute("SELECT * FROM auto_posto_expenses WHERE user_id=?", (user_id,))],
+                "notification_preferences": [dict(r) for r in connection.execute("SELECT * FROM notification_preferences WHERE user_id=?", (user_id,))],
             }
         response = app.response_class(json.dumps(payload, ensure_ascii=False, indent=2), mimetype="application/json")
         response.headers["Content-Disposition"] = "attachment; filename=financas-backup.json"
         return response
+
+    if app.config.get("ENABLE_NOTIFICATION_SCHEDULER") and app.config.get("VAPID_PRIVATE_KEY"):
+        scheduler_key = str(Path(app.config["DATABASE"]).resolve())
+        if scheduler_key not in _NOTIFICATION_SCHEDULERS_STARTED:
+            _NOTIFICATION_SCHEDULERS_STARTED.add(scheduler_key)
+
+            def notification_scheduler() -> None:
+                while True:
+                    try:
+                        send_due_notifications()
+                    except Exception:
+                        app.logger.exception("Falha ao processar notificações diárias")
+                    time.sleep(app.config["NOTIFICATION_POLL_SECONDS"])
+
+            threading.Thread(
+                target=notification_scheduler,
+                name="nexo-daily-notifications",
+                daemon=True,
+            ).start()
 
     return app
 

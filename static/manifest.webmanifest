@@ -1,7 +1,7 @@
 {
-  "name": "Nexo FinanÃ§as Pessoais",
+  "name": "Nexo Finanças Pessoais",
   "short_name": "Nexo",
-  "description": "Controle privado de finanÃ§as pessoais.",
+  "description": "Controle privado de finanças pessoais.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

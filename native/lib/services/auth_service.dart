@@ -83,6 +83,15 @@ class AuthService {
       _send('POST', '/expenses/$id/restore', const {});
   Future<void> deleteExpense(int id) => _delete('/expenses/$id');
 
+  Future<Map<String, dynamic>> autoPosto() => _get('/auto-posto');
+  Future<Map<String, dynamic>> updateAutoPostoLimit(int limitCents) =>
+      _send('PUT', '/auto-posto/limit', {'limit_cents': limitCents});
+  Future<Map<String, dynamic>> createAutoPostoExpense(
+          Map<String, dynamic> body) =>
+      _send('POST', '/auto-posto/expenses', body);
+  Future<void> deleteAutoPostoExpense(int id) =>
+      _delete('/auto-posto/expenses/$id');
+
   Future<Map<String, String>> _headers() async {
     final token = await _storage.read(key: 'auth_token');
     if (token == null) {

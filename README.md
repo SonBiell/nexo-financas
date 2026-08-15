@@ -12,6 +12,21 @@ Aplicação web pessoal para controlar carteira, entradas, saídas, contas a pag
 - Login de usuário único, senha protegida por hash e sessões seguras.
 - Exportação de backup em JSON.
 - Layout responsivo em dark mode.
+- Aba **Auto Posto** com limite independente, saldo disponível e histórico de abastecimento, troca de óleo e manutenção.
+- Notificações Web Push diárias, configuráveis por usuário, para desktop e PWA instalada no celular.
+
+## Auto Posto e notificações
+
+O limite do Auto Posto não altera a carteira principal. Cada despesa automotiva reduz o valor disponível imediatamente; ao excluir o lançamento, o valor volta para o limite. O limite pode ser editado, mas nunca para um valor inferior ao total já utilizado.
+
+As chaves VAPID de Web Push são geradas automaticamente na mesma pasta privada do banco e não entram no Git. Em produção, o agendador interno fica ativo por padrão e envia no máximo um lembrete por usuário a cada dia. As configurações opcionais são:
+
+- `ENABLE_NOTIFICATION_SCHEDULER=1`: ativa a verificação periódica no servidor.
+- `VAPID_SUBJECT=mailto:seu-email@example.com`: contato do responsável pelas mensagens Push.
+- `NOTIFICATION_TASK_TOKEN=`: protege `POST /api/v2/notifications/dispatch` caso um cron externo seja usado.
+- `VAPID_PRIVATE_KEY` e `VAPID_PUBLIC_KEY`: permitem fornecer um par VAPID existente; sem elas, o Nexo cria e persiste um par automaticamente.
+
+Web Push exige HTTPS fora de `localhost`. No iPhone/iPad, o usuário precisa instalar o Nexo na Tela de Início antes de ativar as notificações.
 
 ## Executar no Windows
 
@@ -74,4 +89,3 @@ python -m unittest discover -s tests -v
 ```
 
 O GitHub Actions executa essa suíte automaticamente em cada envio.
-

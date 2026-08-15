@@ -2,6 +2,7 @@ import tempfile
 import unittest
 import sqlite3
 from datetime import date
+from unittest.mock import patch
 
 from app import create_app
 
@@ -16,12 +17,12 @@ class FinanceAppTest(unittest.TestCase):
     def test_dashboard_loads(self):
         response = self.client.get("/dashboard")
         self.assertEqual(response.status_code, 200)
-        self.assertIn("VisÃ£o geral".encode(), response.data)
+        self.assertIn("Visão geral".encode(), response.data)
         self.assertIn(b"dashboard-recent", response.data)
         self.assertIn(b"expenses-desktop.css", response.data)
 
     def test_frontend_routes_and_theme_assets_load_without_server_errors(self):
-        for path in ("/dashboard", "/transactions", "/expenses", "/categories", "/login", "/register", "/health"):
+        for path in ("/dashboard", "/transactions", "/expenses", "/auto-posto", "/categories", "/login", "/register", "/health"):
             with self.subTest(path=path):
                 response = self.client.get(path)
                 try:
@@ -45,7 +46,7 @@ class FinanceAppTest(unittest.TestCase):
             "installment_count": "1", "category_id": "", "notes": "",
         })
         response = self.client.get("/dashboard")
-        self.assertIn("VisÃ£o das despesas".encode(), response.data)
+        self.assertIn("Visão das despesas".encode(), response.data)
         self.assertIn(b"Conta vencida", response.data)
         self.assertIn("Atrasada".encode(), response.data)
 
@@ -138,6 +139,58 @@ class FinanceAppTest(unittest.TestCase):
         remaining = connection.execute("SELECT COUNT(*) FROM expenses WHERE description='Internet'").fetchone()[0]
         connection.close()
         self.assertEqual(remaining, 0)
+
+    def test_auto_posto_enforces_editable_limit_and_restores_it_on_delete(self):
+        updated = self.client.post("/auto-posto/limit", data={"limit": "1.000,00"}, follow_redirects=True)
+        self.assertIn("Limite do Auto Posto atualizado".encode(), updated.data)
+        created = self.client.post("/auto-posto/expenses", data={
+            "expense_type": "fuel", "fuel_type": "gasoline", "amount": "250,00",
+            "occurred_on": date.today().isoformat(), "odometer_km": "45200",
+            "description": "Posto da avenida", "notes": "Tanque cheio",
+        }, follow_redirects=True)
+        self.assertIn("R$ 750,00".encode(), created.data)
+        self.assertIn("Gasolina".encode(), created.data)
+        blocked = self.client.post("/auto-posto/expenses", data={
+            "expense_type": "maintenance", "fuel_type": "", "amount": "800,00",
+            "occurred_on": date.today().isoformat(), "odometer_km": "", "description": "Pneus", "notes": "",
+        }, follow_redirects=True)
+        self.assertIn("Limite insuficiente".encode(), blocked.data)
+        lowered = self.client.post("/auto-posto/limit", data={"limit": "200,00"}, follow_redirects=True)
+        self.assertIn("não pode ficar abaixo".encode(), lowered.data)
+
+        connection = sqlite3.connect(self.db_file.name)
+        expense_id = connection.execute("SELECT id FROM auto_posto_expenses").fetchone()[0]
+        self.assertEqual(connection.execute("SELECT COUNT(*) FROM auto_posto_expenses").fetchone()[0], 1)
+        connection.close()
+        deleted = self.client.post(f"/auto-posto/expenses/{expense_id}/delete", follow_redirects=True)
+        self.assertIn("R$ 1.000,00".encode(), deleted.data)
+        summary = self.client.get(f"/api/summary?month={date.today():%Y-%m}").get_json()
+        self.assertEqual(summary["balance_cents"], 0)
+
+    def test_daily_push_subscription_and_dispatch_are_idempotent(self):
+        subscribed = self.client.post("/notifications/subscribe", json={
+            "subscription": {"endpoint": "test://push/device-1", "keys": {"p256dh": "public-key", "auth": "auth-key"}},
+            "timezone": "America/Sao_Paulo",
+        })
+        self.assertEqual(subscribed.status_code, 200)
+        self.client.post("/notifications/preferences", data={"daily_time": "00:00"})
+        self.app.config.update(NOTIFICATION_TASK_TOKEN="task-secret", VAPID_PRIVATE_KEY="test-private-key")
+        with patch("app.webpush") as push:
+            first = self.client.post(
+                "/api/v2/notifications/dispatch?force=1",
+                headers={"Authorization": "Bearer task-secret"},
+            )
+            second = self.client.post(
+                "/api/v2/notifications/dispatch?force=1",
+                headers={"Authorization": "Bearer task-secret"},
+            )
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(first.get_json()["sent"], 1)
+        self.assertEqual(second.get_json()["sent"], 0)
+        push.assert_called_once()
+        payload = push.call_args.kwargs["data"]
+        self.assertIn("Auto Posto", payload)
+        self.assertIn("R$ 0,00", payload)
 
 
 class AuthenticationTest(unittest.TestCase):
@@ -306,6 +359,25 @@ class NativeApiAuthenticationTest(unittest.TestCase):
         self.assertEqual(connection.execute("SELECT COUNT(*) FROM expenses WHERE description='Conta compartilhada'").fetchone()[0], 1)
         self.assertEqual(connection.execute("SELECT COUNT(*) FROM transactions WHERE source='expense_payment'").fetchone()[0], 1)
         connection.close()
+
+    def test_native_auto_posto_api_uses_a_separate_limit(self):
+        registered = self.register("autoposto")
+        headers = {"Authorization": f"Bearer {registered.get_json()['token']}"}
+        limit = self.client.put("/api/v2/auto-posto/limit", headers=headers, json={"limit_cents": 60000})
+        self.assertEqual(limit.status_code, 200)
+        created = self.client.post("/api/v2/auto-posto/expenses", headers=headers, json={
+            "expense_type": "fuel", "fuel_type": "ethanol", "amount_cents": 18000,
+            "occurred_on": date.today().isoformat(), "odometer_km": 32100,
+        })
+        self.assertEqual(created.status_code, 201)
+        self.assertEqual(created.get_json()["available_cents"], 42000)
+        blocked = self.client.post("/api/v2/auto-posto/expenses", headers=headers, json={
+            "expense_type": "maintenance", "amount_cents": 50000, "occurred_on": date.today().isoformat(),
+        })
+        self.assertEqual(blocked.status_code, 409)
+        listing = self.client.get("/api/v2/auto-posto", headers=headers).get_json()
+        self.assertEqual(listing["spent_cents"], 18000)
+        self.assertEqual(len(listing["expenses"]), 1)
 
 
 if __name__ == "__main__":

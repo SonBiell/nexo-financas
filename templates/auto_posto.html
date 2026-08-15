@@ -1,0 +1,105 @@
+{% extends 'base.html' %}
+{% block title %}Auto Posto{% endblock %}
+{% block content %}
+<div class="page-head auto-posto-head">
+  <div>
+    <p class="eyebrow">CONTROLE AUTOMOTIVO</p>
+    <h1>Auto Posto</h1>
+    <p>Abastecimento, troca de óleo e manutenção dentro de um limite exclusivo.</p>
+  </div>
+  <button type="button" class="button limit-shortcut" data-scroll-to="limit-settings">Editar limite</button>
+</div>
+
+<section class="auto-summary" aria-label="Resumo do limite">
+  <article class="auto-balance">
+    <div><span>Limite disponível</span><strong>{{ summary.available_cents|money }}</strong><small>Pronto para novos lançamentos</small></div>
+    <i aria-hidden="true">⛽</i>
+  </article>
+  <article><span>Utilizado</span><strong>{{ summary.spent_cents|money }}</strong><small>{{ summary.usage_percent }}% do limite</small></article>
+  <article><span>Limite total</span><strong>{{ summary.limit_cents|money }}</strong><small>Editável a qualquer momento</small></article>
+  <div class="limit-progress" aria-label="{{ summary.usage_percent }}% do limite utilizado"><i style="width:{{ summary.usage_percent }}%"></i></div>
+</section>
+
+<div class="auto-layout">
+  <section class="panel auto-expense-form">
+    <div class="panel-head"><div><p class="eyebrow">NOVO LANÇAMENTO</p><h2>Adicionar despesa</h2></div><small>Desconta do limite agora</small></div>
+    <form method="post" action="{{ url_for('create_auto_posto_expense') }}" class="form-grid">
+      <label>Tipo de despesa
+        <select required name="expense_type" id="auto-expense-type">
+          <option value="fuel">Abastecimento</option>
+          <option value="oil_change">Troca de óleo</option>
+          <option value="maintenance">Manutenção</option>
+        </select>
+      </label>
+      <label id="fuel-type-field">Combustível
+        <select name="fuel_type" id="fuel-type">
+          <option value="gasoline">Gasolina</option>
+          <option value="ethanol">Etanol</option>
+        </select>
+      </label>
+      <label>Valor (R$)<input required name="amount" inputmode="decimal" placeholder="0,00"></label>
+      <label>Data<input required type="date" name="occurred_on" value="{{ today }}"></label>
+      <label>Quilometragem <small>(opcional)</small><input type="number" name="odometer_km" min="0" step="1" inputmode="numeric" placeholder="Ex.: 45200"></label>
+      <label>Descrição <small>(opcional)</small><input name="description" maxlength="100" placeholder="Ex.: Revisão dos freios"></label>
+      <label class="full">Observação <small>(opcional)</small><textarea name="notes" rows="2" maxlength="500"></textarea></label>
+      <button class="button full" {% if summary.available_cents <= 0 %}disabled title="Defina ou aumente o limite primeiro"{% endif %}>Registrar no Auto Posto</button>
+    </form>
+    {% if summary.limit_cents == 0 %}<p class="auto-form-hint">Defina um limite antes de registrar a primeira despesa.</p>{% endif %}
+  </section>
+
+  <aside class="auto-settings">
+    <section class="panel" id="limit-settings">
+      <div class="panel-head"><div><p class="eyebrow">ORÇAMENTO</p><h2>Limite da conta</h2></div></div>
+      <p class="settings-copy">O novo limite nunca pode ser menor que o valor já utilizado.</p>
+      <form method="post" action="{{ url_for('update_auto_posto_limit') }}" class="setting-form">
+        <label>Novo limite (R$)<input required name="limit" inputmode="decimal" value="{{ '%.2f'|format(summary.limit_cents / 100)|replace('.', ',') }}"></label>
+        <button class="button">Salvar limite</button>
+      </form>
+    </section>
+
+    <section class="panel notification-card" data-vapid-key="{{ vapid_public_key }}">
+      <div class="notification-title"><span class="notification-icon" aria-hidden="true">●</span><div><p class="eyebrow">LEMBRETE DIÁRIO</p><h2>Notificações</h2></div></div>
+      <p class="settings-copy">Receba no desktop ou no celular um lembrete com o saldo disponível do Auto Posto.</p>
+      <div class="notification-status {{ 'is-active' if notification.active else '' }}">
+        <i></i><span>{{ 'Ativas neste dispositivo' if notification.active else 'Desativadas neste dispositivo' }}</span>
+      </div>
+      <form method="post" action="{{ url_for('update_notification_preferences') }}" class="notification-time-form">
+        <label>Horário diário<input type="time" name="daily_time" value="{{ notification.daily_time }}" required></label>
+        <button class="button secondary">Atualizar horário</button>
+      </form>
+      {% if vapid_public_key %}
+        <button type="button" class="button notification-toggle" data-enabled="{{ 'true' if notification.active else 'false' }}">
+          {{ 'Desativar neste dispositivo' if notification.active else 'Ativar notificações' }}
+        </button>
+        <small class="notification-help">No iPhone/iPad, instale o Nexo na Tela de Início antes de ativar.</small>
+      {% else %}
+        <p class="notification-unavailable">As chaves de notificação ainda não estão disponíveis neste ambiente.</p>
+      {% endif %}
+      <p class="notification-feedback" role="status" aria-live="polite"></p>
+    </section>
+  </aside>
+</div>
+
+<section class="panel auto-history">
+  <div class="panel-head"><div><p class="eyebrow">HISTÓRICO</p><h2>Despesas automotivas</h2></div><small>{{ expenses|length }} lançamento{{ '' if expenses|length == 1 else 's' }}</small></div>
+  {% if expenses %}
+    <div class="table-scroll"><table>
+      <thead><tr><th>Despesa</th><th>Data</th><th>Quilometragem</th><th>Valor</th><th>Observação</th><th>Opções</th></tr></thead>
+      <tbody>{% for item in expenses %}
+        {% set type_label = {'fuel':'Abastecimento','oil_change':'Troca de óleo','maintenance':'Manutenção'}[item.expense_type] %}
+        {% set fuel_label = {'gasoline':'Gasolina','ethanol':'Etanol'}.get(item.fuel_type, '') %}
+        <tr>
+          <td data-label="Despesa"><strong>{{ type_label }}{% if fuel_label %} · {{ fuel_label }}{% endif %}</strong>{% if item.description %}<small class="block">{{ item.description }}</small>{% endif %}</td>
+          <td data-label="Data">{{ item.occurred_on[8:10] }}/{{ item.occurred_on[5:7] }}/{{ item.occurred_on[:4] }}</td>
+          <td data-label="Quilometragem">{{ '{:,.0f} km'.format(item.odometer_km)|replace(',', '.') if item.odometer_km is not none else '—' }}</td>
+          <td data-label="Valor"><strong class="auto-value">- {{ item.amount_cents|money }}</strong></td>
+          <td data-label="Observação">{{ item.notes or '—' }}</td>
+          <td data-label="Opções" class="mobile-actions"><form method="post" action="{{ url_for('delete_auto_posto_expense', expense_id=item.id) }}" data-confirm="Excluir esta despesa e devolver o valor ao limite?"><button class="action delete">× Excluir</button></form></td>
+        </tr>
+      {% endfor %}</tbody>
+    </table></div>
+  {% else %}
+    <div class="empty"><span>⛽</span><h3>Nenhuma despesa automotiva</h3><p>Defina seu limite e registre o primeiro abastecimento, troca de óleo ou manutenção.</p></div>
+  {% endif %}
+</section>
+{% endblock %}
