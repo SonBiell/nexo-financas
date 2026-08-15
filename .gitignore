@@ -7,6 +7,8 @@ instance/
 *.db
 *.db-shm
 *.db-wal
+vapid_private.pem
+vapid_public.txt
 work/
 outputs/
 build/
