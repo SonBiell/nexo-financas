@@ -27,7 +27,7 @@ from invoice_pdf import build_auto_posto_invoice_pdf
 
 
 BASE_DIR = Path(__file__).resolve().parent
-AUTO_POSTO_TYPES = {"fuel", "oil_change", "maintenance"}
+AUTO_POSTO_TYPES = {"fuel", "oil_change", "maintenance", "other"}
 AUTO_POSTO_FUELS = {"gasoline", "ethanol"}
 _NOTIFICATION_SCHEDULERS_STARTED: set[str] = set()
 
@@ -217,7 +217,37 @@ def create_app(test_config: dict | None = None) -> Flask:
                 connection.execute(
                     "ALTER TABLE auto_posto_expenses ADD COLUMN invoice_id INTEGER REFERENCES auto_posto_invoices(id) ON DELETE RESTRICT"
                 )
+            auto_expense_sql = connection.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='auto_posto_expenses'"
+            ).fetchone()["sql"]
+            if "'other'" not in auto_expense_sql:
+                connection.commit()
+                connection.execute("PRAGMA foreign_keys=OFF")
+                connection.execute("""CREATE TABLE auto_posto_expenses_v2 (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    invoice_id INTEGER REFERENCES auto_posto_invoices(id) ON DELETE RESTRICT,
+                    expense_type TEXT NOT NULL CHECK(expense_type IN ('fuel','oil_change','maintenance','other')),
+                    fuel_type TEXT CHECK(fuel_type IN ('gasoline','ethanol') OR fuel_type IS NULL),
+                    description TEXT NOT NULL DEFAULT '',
+                    amount_cents INTEGER NOT NULL CHECK(amount_cents > 0),
+                    occurred_on TEXT NOT NULL,
+                    odometer_km INTEGER CHECK(odometer_km IS NULL OR odometer_km >= 0),
+                    notes TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    CHECK((expense_type = 'fuel' AND fuel_type IS NOT NULL) OR (expense_type != 'fuel' AND fuel_type IS NULL)))""")
+                connection.execute("""INSERT INTO auto_posto_expenses_v2(
+                    id,user_id,invoice_id,expense_type,fuel_type,description,amount_cents,
+                    occurred_on,odometer_km,notes,created_at)
+                    SELECT id,user_id,invoice_id,expense_type,fuel_type,description,amount_cents,
+                           occurred_on,odometer_km,notes,created_at
+                    FROM auto_posto_expenses""")
+                connection.execute("DROP TABLE auto_posto_expenses")
+                connection.execute("ALTER TABLE auto_posto_expenses_v2 RENAME TO auto_posto_expenses")
+                connection.commit()
+                connection.execute("PRAGMA foreign_keys=ON")
             connection.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_expenses_recurrence_due ON expenses(recurrence_key, due_on) WHERE recurrence_key IS NOT NULL")
+            connection.execute("CREATE INDEX IF NOT EXISTS idx_auto_posto_expenses_user_date ON auto_posto_expenses(user_id, occurred_on DESC)")
             connection.execute("CREATE INDEX IF NOT EXISTS idx_auto_posto_expenses_invoice ON auto_posto_expenses(invoice_id)")
             migrated = connection.execute("SELECT value FROM app_metadata WHERE key='expenses_split_v1'").fetchone()
             if not migrated:

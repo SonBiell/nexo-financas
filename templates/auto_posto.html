@@ -29,6 +29,7 @@
           <option value="fuel">Abastecimento</option>
           <option value="oil_change">Troca de óleo</option>
           <option value="maintenance">Manutenção</option>
+          <option value="other">Outros</option>
         </select>
       </label>
       <label id="fuel-type-field">Combustível
@@ -73,7 +74,7 @@
     <div class="table-scroll"><table>
       <thead><tr><th>Gasto</th><th>Data</th><th>Quilometragem</th><th>Valor</th><th>Observação</th><th>Fatura</th></tr></thead>
       <tbody>{% for item in expenses %}
-        {% set type_label = {'fuel':'Abastecimento','oil_change':'Troca de óleo','maintenance':'Manutenção'}[item.expense_type] %}
+        {% set type_label = {'fuel':'Abastecimento','oil_change':'Troca de óleo','maintenance':'Manutenção','other':'Outros'}[item.expense_type] %}
         {% set fuel_label = {'gasoline':'Gasolina','ethanol':'Etanol'}.get(item.fuel_type, '') %}
         <tr>
           <td data-label="Gasto"><strong>{{ type_label }}{% if fuel_label %} · {{ fuel_label }}{% endif %}</strong>{% if item.description %}<small class="block">{{ item.description }}</small>{% endif %}</td>
@@ -89,7 +90,7 @@
       {% endfor %}</tbody>
     </table></div>
   {% else %}
-    <div class="empty"><span>⛽</span><h3>Nenhum gasto automotivo</h3><p>Defina seu limite e registre o primeiro abastecimento, troca de óleo ou manutenção.</p></div>
+    <div class="empty"><span>⛽</span><h3>Nenhum gasto automotivo</h3><p>Defina seu limite e registre o primeiro abastecimento, troca de óleo, manutenção ou outro gasto.</p></div>
   {% endif %}
 </section>
 

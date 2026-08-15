@@ -219,6 +219,26 @@ class FinanceAppTest(unittest.TestCase):
         summary = self.client.get(f"/api/summary?month={date.today():%Y-%m}").get_json()
         self.assertEqual(summary["balance_cents"], 100000)
 
+    def test_auto_posto_accepts_other_expenses(self):
+        self.client.post(
+            "/auto-posto/limit",
+            data={"limit": "500,00", "invoice_due_day": "10"},
+        )
+        created = self.client.post("/auto-posto/expenses", data={
+            "expense_type": "other", "fuel_type": "", "amount": "75,00",
+            "occurred_on": date.today().isoformat(), "odometer_km": "",
+            "description": "Lavagem completa", "notes": "",
+        }, follow_redirects=True)
+        self.assertEqual(created.status_code, 200)
+        self.assertIn("Outros".encode(), created.data)
+        self.assertIn(b"Lavagem completa", created.data)
+        connection = sqlite3.connect(self.db_file.name)
+        saved = connection.execute(
+            "SELECT expense_type,fuel_type,amount_cents FROM auto_posto_expenses"
+        ).fetchone()
+        connection.close()
+        self.assertEqual(saved, ("other", None, 7500))
+
     def test_daily_general_expense_notifications_are_idempotent(self):
         for description, due_on, amount in (
             ("Conta vencida", date.today() - timedelta(days=1), "90,00"),

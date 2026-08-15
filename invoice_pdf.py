@@ -40,6 +40,7 @@ def expense_label(item: dict) -> str:
         "fuel": "Abastecimento",
         "oil_change": "Troca de óleo",
         "maintenance": "Manutenção",
+        "other": "Outros",
     }
     fuel_labels = {"gasoline": "Gasolina", "ethanol": "Etanol"}
     label = labels.get(item.get("expense_type"), "Despesa automotiva")

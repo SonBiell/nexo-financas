@@ -76,7 +76,7 @@ CREATE TABLE IF NOT EXISTS auto_posto_expenses (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   invoice_id INTEGER REFERENCES auto_posto_invoices(id) ON DELETE RESTRICT,
-  expense_type TEXT NOT NULL CHECK(expense_type IN ('fuel','oil_change','maintenance')),
+  expense_type TEXT NOT NULL CHECK(expense_type IN ('fuel','oil_change','maintenance','other')),
   fuel_type TEXT CHECK(fuel_type IN ('gasoline','ethanol') OR fuel_type IS NULL),
   description TEXT NOT NULL DEFAULT '',
   amount_cents INTEGER NOT NULL CHECK(amount_cents > 0),
